@@ -18,6 +18,8 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 app = FastAPI(title="Z1 Prospect IA")
 app.include_router(meta_router)
 app.include_router(ads_router)
+from z1blogs import router as blogs_router
+app.include_router(blogs_router)
 CATALOG = "https://drive.google.com/file/d/1vu44BXv5hsItreNOfpU_AR6NK6lLrgiF/view?usp=drivesdk"
 REGISTER = "https://escritorio.zyone.com.br/cadastro#?id=leticiajulia"
 COOKIE_NAME = "z1_session"
@@ -282,4 +284,5 @@ permissões e tokens oficiais do Instagram. Não há prospecção não solicitad
 <section><h2>Cadastro Zyone</h2><p>Link disponível. Integração de cadastro via API
 depende de documentação e credenciais oficiais da Zyone.</p></section>
 </main></html>"""
+
 
