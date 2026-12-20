@@ -37,7 +37,8 @@ def api(url, form=None, token=None, data=None):
     headers = {"Accept":"application/json"}
     body = None
     if form:
-        body = urlencode(form).encode()
+        body = urlencode(form).encode("utf-8")
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
     if data:
         body = json.dumps(data).encode()
         headers["Content-Type"] = "application/json"
@@ -47,6 +48,27 @@ def api(url, form=None, token=None, data=None):
         with build_opener(NoRedirect()).open(HTTPRequest(url, body, headers), timeout=20) as r:
             return json.load(r)
     except HTTPError as e:
+        # Only expose known OAuth error identifiers, never upstream descriptions,
+        # request bodies, authorization codes, credentials or tokens.
+        if url == TOKEN:
+            try:
+                payload = json.loads(e.read(8192))
+                error = payload.get("error") if isinstance(payload, dict) else None
+            except (ValueError, OSError):
+                error = None
+            messages = {
+                "invalid_client": "Google OAuth: invalid_client — confira se a chave secreta ativa pertence ao ID deste cliente.",
+                "deleted_client": "Google OAuth: deleted_client — cliente OAuth excluído.",
+                "invalid_grant": "Google OAuth: invalid_grant — reinicie a autorização pelo painel.",
+                "redirect_uri_mismatch": "Google OAuth: redirect_uri_mismatch — confira a URI de retorno cadastrada.",
+                "unauthorized_client": "Google OAuth: unauthorized_client — confira o tipo e as permissões do cliente.",
+                "invalid_request": "Google OAuth: invalid_request — solicitação de token inválida.",
+                "access_denied": "Google OAuth: access_denied — autorização não concedida.",
+                "unsupported_grant_type": "Google OAuth: unsupported_grant_type — tipo de autorização não aceito.",
+            }
+            if isinstance(error, str) and error in messages:
+                raise HTTPException(502, messages[error]) from None
+            raise HTTPException(502, f"Google OAuth: falha na troca de token (HTTP {e.code}).") from None
         raise HTTPException(502, f"Provedor retornou HTTP {e.code}") from None
     except (ValueError, OSError):
         raise HTTPException(502, "Resposta incerta. Confira o painel do provedor.") from None
