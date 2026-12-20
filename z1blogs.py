@@ -1,0 +1,179 @@
+"""Rotas privadas. Montar somente atrás da autenticação do Z1 Prospect."""
+import hashlib
+import html
+import json
+import os
+import secrets
+import sqlite3
+from typing import Literal
+from urllib.parse import urlencode
+from urllib.request import Request as HTTPRequest, build_opener, HTTPRedirectHandler
+from urllib.error import HTTPError
+
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import HTMLResponse, RedirectResponse
+from pydantic import BaseModel, ConfigDict, Field
+
+router = APIRouter(prefix="/blogs")
+BASE = "https://z1-prospect-ia.onrender.com"
+G = "https://www.googleapis.com/blogger/v3"
+W = "https://public-api.wordpress.com"
+TOKEN = "https://oauth2.googleapis.com/token"
+HEAD = {"Cache-Control":"no-store","Referrer-Policy":"no-referrer",
+        "Content-Security-Policy":"default-src 'none'; frame-ancestors 'none'; base-uri 'none'"}
+sites = {"pop":"259896146","perfumaria":"259515981"}
+
+def env(key):
+    v = os.environ.get("Z1_"+key, "").strip()
+    if not v:
+        raise HTTPException(503, "Configure Z1_"+key+" no Render")
+    return v
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+def api(url, form=None, token=None, data=None):
+    headers = {"Accept":"application/json"}
+    body = None
+    if form:
+        body = urlencode(form).encode()
+    if data:
+        body = json.dumps(data).encode()
+        headers["Content-Type"] = "application/json"
+    if token:
+        headers["Authorization"] = "Bearer "+token
+    try:
+        with build_opener(NoRedirect()).open(HTTPRequest(url, body, headers), timeout=20) as r:
+            return json.load(r)
+    except HTTPError as e:
+        raise HTTPException(502, f"Provedor retornou HTTP {e.code}") from None
+    except (ValueError, OSError):
+        raise HTTPException(502, "Resposta incerta. Confira o painel do provedor.") from None
+
+def page(body):
+    return HTMLResponse('<!doctype html><html lang="pt-BR"><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width,initial-scale=1">'
+        '<title>Z1 Blogger Automação</title><h1>Z1 Blogger Automação</h1>'+body+'</html>',headers=HEAD)
+
+@router.get("")
+def panel():
+    links = [("google","Google Blogger"),("pop","WordPress Pop"),("perfumaria","WordPress Perfumaria")]
+    return page(''.join(f'<p><a href="/blogs/connect/{k}">Autorizar {name}</a></p>' for k,name in links)
+        +'<p><a href="/blogs/discover">Listar blogs do Blogger</a></p>'
+        +'<p>Envio autenticado por POST /blogs/posts. O padrão é rascunho.</p>')
+
+def client(key):
+    return "GOOGLE" if key=="google" else "WP"
+
+@router.get("/connect/{key}")
+def connect(key: Literal["google","pop","perfumaria"]):
+    prefix = client(key)
+    env(prefix+"_CLIENT_SECRET")
+    nonce = secrets.token_urlsafe(32)
+    args = dict(client_id=env(prefix+"_CLIENT_ID"),response_type="code",
+                redirect_uri=BASE+"/blogs/callback/"+prefix.lower(),state=nonce)
+    if key=="google":
+        url="https://accounts.google.com/o/oauth2/v2/auth"
+        args.update(scope="https://www.googleapis.com/auth/blogger",access_type="offline",prompt="consent")
+    else:
+        url=W+"/oauth2/authorize"
+        args.update(blog=sites[key],scope="posts")
+    r=RedirectResponse(url+"?"+urlencode(args),303,headers=HEAD)
+    r.set_cookie("__Host-z1oauth",key+"."+nonce,secure=True,httponly=True,samesite="lax",max_age=600,path="/")
+    return r
+
+@router.get("/callback/{provider}")
+def callback(provider: Literal["google","wp"], request: Request, state: str="", code: str=""):
+    key,_,nonce=request.cookies.get("__Host-z1oauth","").partition(".")
+    if (not code or not state or key not in (*sites,"google") or client(key).lower()!=provider
+            or not secrets.compare_digest(nonce.encode(),state.encode())):
+        raise HTTPException(400,"Autorização inválida ou expirada")
+    prefix=client(key)
+    result=api(TOKEN if key=="google" else W+"/oauth2/token",dict(
+        grant_type="authorization_code",code=code,redirect_uri=BASE+"/blogs/callback/"+provider,
+        client_id=env(prefix+"_CLIENT_ID"),client_secret=env(prefix+"_CLIENT_SECRET")))
+    if key!="google" and str(result.get("blog_id"))!=sites[key]:
+        raise HTTPException(400,"Site diferente do selecionado")
+    value=result.get("refresh_token" if key=="google" else "access_token")
+    if not value:
+        raise HTTPException(502,"Token ausente. Refaça a autorização.")
+    name="GOOGLE_REFRESH_TOKEN" if key=="google" else "WP_TOKEN_"+key.upper()
+    r=page(f'<p>Copie o valor privado para Z1_{name} em Environment no Render e feche esta aba. '
+           'Não compartilhe este valor.</p><textarea readonly rows="6" cols="35">'+html.escape(value)+'</textarea>')
+    r.delete_cookie("__Host-z1oauth",secure=True,httponly=True,path="/")
+    return r
+
+def google():
+    result=api(TOKEN,dict(grant_type="refresh_token",client_id=env("GOOGLE_CLIENT_ID"),
+        client_secret=env("GOOGLE_CLIENT_SECRET"),refresh_token=env("GOOGLE_REFRESH_TOKEN")))
+    if not result.get("access_token"):
+        raise HTTPException(502,"Falha ao renovar autorização")
+    return result["access_token"]
+
+@router.get("/discover")
+def discover():
+    return [{"id":x["id"],"name":x["name"],"url":x["url"]} for x in
+        api(G+"/users/self/blogs",token=google()).get("items",[])]
+
+class Post(BaseModel):
+    model_config=ConfigDict(extra="forbid",str_strip_whitespace=True)
+    id: str=Field(pattern=r"^[a-zA-Z0-9_-]{1,100}$")
+    blog: Literal["perfumaria","pop"]
+    target: Literal["blogger","wordpress","both"]="both"
+    title: str=Field(min_length=1,max_length=300)
+    content: str=Field(min_length=1,max_length=500000)
+    mode: Literal["draft","publish"]="draft"
+
+def send(p, dest):
+    live=p.mode=="publish" and not (dest=="wordpress" and p.blog=="pop")
+    if live and os.getenv("Z1_BLOGS_LIVE")!="yes":
+        raise HTTPException(403,"Publicação desativada")
+    if dest=="blogger":
+        site=env("BLOGGER_"+p.blog.upper())
+        if not site.isascii() or not site.isdigit():
+            raise HTTPException(503,"ID Blogger inválido")
+        token=google()
+        url=f"{G}/blogs/{site}/posts?isDraft="+("false" if live else "true")
+        args=dict(data=dict(title=p.title,content=p.content))
+    else:
+        site=sites[p.blog]
+        token=env("WP_TOKEN_"+p.blog.upper())
+        url=f"{W}/rest/v1.1/sites/{site}/posts/new"
+        args=dict(form=dict(title=p.title,content=p.content,status="publish" if live else "draft"))
+    key=f"{dest}:{site}:{p.id}"
+    digest=hashlib.sha256(json.dumps([p.title,p.content,live]).encode()).hexdigest()
+    db=sqlite3.connect(os.getenv("Z1_BLOGS_DB","/tmp/z1blogs.sqlite"))
+    try:
+        with db:
+            db.execute("CREATE TABLE IF NOT EXISTS posts (k TEXT PRIMARY KEY, hash TEXT, result TEXT)")
+            new=db.execute("INSERT OR IGNORE INTO posts VALUES(?,?,NULL)",(key,digest)).rowcount
+            if not new:
+                old,result=db.execute("SELECT hash,result FROM posts WHERE k=?",(key,)).fetchone()
+                if old!=digest or not result:
+                    raise HTTPException(409,"ID usado ou envio incerto. Verifique o painel antes de reenviar.")
+                return json.loads(result)
+        obj=api(url, token=token, **args)
+        ident=obj.get("id") or obj.get("ID")
+        if not ident:
+            raise HTTPException(502,"Sem confirmação. Confira o painel.")
+        result=dict(id=str(ident),status=obj.get("status") or ("live" if live else "draft"))
+        with db:
+            db.execute("UPDATE posts SET result=? WHERE k=?",(json.dumps(result),key))
+        return result
+    finally:
+        db.close()
+
+@router.post("/posts")
+def posts(p: Post, request: Request):
+    if request.headers.get("x-z1-blogs")!="1":
+        raise HTTPException(403,"Cabeçalho X-Z1-Blogs obrigatório")
+    results={}
+    for d in (["blogger","wordpress"] if p.target=="both" else [p.target]):
+        try:
+            results[d]=send(p,d)
+        except HTTPException as exc:
+            results[d]={"error":exc.detail,"code":exc.status_code}
+    if any("error" in v for v in results.values()):
+        raise HTTPException(502,results)
+    return results
