@@ -60,6 +60,7 @@ def page(body):
 def panel():
     links = [("google","Google Blogger"),("pop","WordPress Pop"),("perfumaria","WordPress Perfumaria")]
     return page(''.join(f'<p><a href="/blogs/connect/{k}">Autorizar {name}</a></p>' for k,name in links)
+        +'<p><a href="/blogs/status">Verificar conexões sem publicar</a></p>'
         +'<p><a href="/blogs/discover">Listar blogs do Blogger</a></p>'
         +'<p>Envio autenticado por POST /blogs/posts. O padrão é rascunho.</p>')
 
@@ -110,6 +111,26 @@ def google():
     if not result.get("access_token"):
         raise HTTPException(502,"Falha ao renovar autorização")
     return result["access_token"]
+
+@router.get("/status")
+def status():
+    rows=[]
+    for key,site in sites.items():
+        try:
+            info=api(f"{W}/rest/v1.1/sites/{site}/posts/?status=draft&context=edit&number=1&fields=ID",
+                     token=env("WP_TOKEN_"+key.upper()))
+            msg="Leitura de rascunhos confirmada" if isinstance(info.get("posts"),list) else "Resposta inesperada"
+        except HTTPException as exc:
+            msg=exc.detail
+        rows.append(f"<li>WordPress {key.title()} · {html.escape(msg)}</li>")
+    try:
+        blogs={str(item["id"]) for item in discover()}
+        for key in sites:
+            msg="Blog encontrado" if os.getenv("Z1_BLOGGER_"+key.upper()) in blogs else "Verifique o ID do blog"
+            rows.append(f"<li>Blogger {key.title()} · {msg}</li>")
+    except HTTPException as exc:
+        rows.append(f"<li>Blogger · {html.escape(exc.detail)}</li>")
+    return page("<h2>Conexões</h2><ul>"+"".join(rows)+'</ul><p>O Universo Pop Z1 no WordPress recebe apenas rascunhos.</p><a href="/blogs">Voltar</a>')
 
 @router.get("/discover")
 def discover():
