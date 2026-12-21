@@ -3,6 +3,7 @@ import hashlib
 import html
 import json
 import os
+import re
 import secrets
 import sqlite3
 from typing import Literal
@@ -20,7 +21,7 @@ G = "https://www.googleapis.com/blogger/v3"
 W = "https://public-api.wordpress.com"
 TOKEN = "https://oauth2.googleapis.com/token"
 HEAD = {"Cache-Control":"no-store","Referrer-Policy":"no-referrer",
-        "Content-Security-Policy":"default-src 'none'; frame-ancestors 'none'; base-uri 'none'"}
+        "Content-Security-Policy":"default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"}
 sites = {"pop":"259896146","perfumaria":"259515981"}
 
 def env(key):
@@ -84,6 +85,9 @@ def panel():
     return page(''.join(f'<p><a href="/blogs/connect/{k}">Autorizar {name}</a></p>' for k,name in links)
         +'<p><a href="/blogs/status">Verificar conexões sem publicar</a></p>'
         +'<p><a href="/blogs/discover">Listar blogs do Blogger</a></p>'
+        +'<h2>Universo Pop Z1</h2><form action="/blogs/importar" method="get">'
+        +'<label>ID do artigo do WordPress <input type="number" min="1" required name="post_id"></label> '
+        +'<button>Conferir artigo</button></form><p>A cópia é criada como rascunho no Blogger. O original é preservado.</p>'
         +'<p>Envio autenticado por POST /blogs/posts. O padrão é rascunho.</p>')
 
 def client(key):
@@ -166,6 +170,7 @@ class Post(BaseModel):
     target: Literal["blogger","wordpress","both"]="both"
     title: str=Field(min_length=1,max_length=300)
     content: str=Field(min_length=1,max_length=500000)
+    labels: list[str]=Field(default_factory=list,max_length=10)
     mode: Literal["draft","publish"]="draft"
 
 def send(p, dest):
@@ -178,7 +183,7 @@ def send(p, dest):
             raise HTTPException(503,"ID Blogger inválido")
         token=google()
         url=f"{G}/blogs/{site}/posts?isDraft="+("false" if live else "true")
-        args=dict(data=dict(title=p.title,content=p.content))
+        args=dict(data=dict(title=p.title,content=p.content,labels=p.labels))
     else:
         site=sites[p.blog]
         token=env("WP_TOKEN_"+p.blog.upper())
@@ -220,3 +225,53 @@ def posts(p: Post, request: Request):
     if any("error" in v for v in results.values()):
         raise HTTPException(502,results)
     return results
+
+
+def pop_source(post_id):
+    if post_id < 1 or post_id > 2147483647:
+        raise HTTPException(400,"ID inválido")
+    wp=sites["pop"]
+    obj=api(f"{W}/rest/v1.1/sites/{wp}/posts/{post_id}?context=edit",token=env("WP_TOKEN_POP"))
+    if str(obj.get("ID"))!=str(post_id) or obj.get("type")!="post" or obj.get("status") not in ("draft","publish") or obj.get("password"):
+        raise HTTPException(400,"Confira o artigo e sua visibilidade")
+    title=html.unescape(obj["title"]).strip()
+    content=re.sub(r"<!--\s*/?wp:.*?-->","",obj["content"],flags=re.S).strip()
+    if not title or not content or re.search(r"<(?:script|form|object|iframe)\b",content,re.I):
+        raise HTTPException(400,"Revise o HTML no WordPress antes de importar")
+    content=content.replace("<img ",'<img style="max-width:100%;height:auto" ')
+    categories={128:"Cinema",129:"Música",130:"Games"}
+    labels=[categories[post_id]] if post_id in categories else []
+    return Post(id=f"wp-{wp}-{post_id}",blog="pop",target="blogger",title=title,content=content,labels=labels)
+
+def revision(p):
+    return hashlib.sha256(json.dumps([p.title,p.content]).encode()).hexdigest()
+
+@router.get("/importar")
+def preview_pop(post_id:int):
+    p=pop_source(post_id)
+    excerpt=html.unescape(re.sub(r"<[^>]*>"," ",p.content)).strip()[:380]
+    return page(f'<h2>{html.escape(p.title)}</h2><p>{html.escape(excerpt)}…</p>'
+        f'<p>WordPress Pop #{post_id} → Blogger Universo Pop Z1 · Rascunho</p>'
+        f'<form method="post" action="/blogs/importar/{post_id}/{revision(p)}">'
+        '<button>Criar rascunho no Blogger</button></form><p><a href="/blogs">Voltar</a></p>')
+
+@router.post("/importar/{post_id}/{digest}")
+def copy_pop(post_id:int,digest:str,request:Request):
+    if request.headers.get("origin")!=BASE:
+        raise HTTPException(403,"Origem inválida")
+    if env("BLOGGER_POP")!="3590376722778639584":
+        raise HTTPException(409,"Verifique o destino")
+    p=pop_source(post_id)
+    if revision(p)!=digest:
+        raise HTTPException(409,"Artigo alterado. Volte e confira a versão atual.")
+    token=google()
+    params={"view":"ADMIN","status":["live","draft","scheduled"],"maxResults":100,"fields":"items(id,title),nextPageToken"}
+    while True:
+        result=api(G+"/blogs/3590376722778639584/posts?"+urlencode(params,doseq=True),token=token)
+        if any(html.unescape(item["title"]).strip().casefold()==p.title.casefold() for item in result.get("items",[])):
+            return page('<p>Esse título já existe no Blogger. Nenhuma cópia criada.</p><a href="/blogs">Voltar</a>')
+        if not result.get("nextPageToken"):
+            break
+        params["pageToken"]=result["nextPageToken"]
+    out=send(p,"blogger")
+    return page(f'<h2>Rascunho criado</h2><p>{html.escape(p.title)}</p><p>ID {html.escape(out["id"])}</p><a href="/blogs">Voltar</a>')
