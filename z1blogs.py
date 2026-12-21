@@ -250,10 +250,13 @@ def revision(p):
 def preview_pop(post_id:int):
     p=pop_source(post_id)
     excerpt=html.unescape(re.sub(r"<[^>]*>"," ",p.content)).strip()[:380]
-    return page(f'<h2>{html.escape(p.title)}</h2><p>{html.escape(excerpt)}…</p>'
+    response=page(f'<h2>{html.escape(p.title)}</h2><p>{html.escape(excerpt)}…</p>'
         f'<p>WordPress Pop #{post_id} → Blogger Universo Pop Z1 · Rascunho</p>'
         f'<form method="post" action="/blogs/importar/{post_id}/{revision(p)}">'
         '<button>Criar rascunho no Blogger</button></form><p><a href="/blogs">Voltar</a></p>')
+
+    response.headers["Referrer-Policy"]="same-origin"
+    return response
 
 @router.post("/importar/{post_id}/{digest}")
 def copy_pop(post_id:int,digest:str,request:Request):
