@@ -6,6 +6,8 @@ import os
 import re
 import secrets
 import sqlite3
+import threading
+from html.parser import HTMLParser
 from typing import Literal
 from urllib.parse import urlencode
 from urllib.request import Request as HTTPRequest, build_opener, HTTPRedirectHandler
@@ -88,7 +90,8 @@ def panel():
         +'<h2>Universo Pop Z1</h2><form action="/blogs/importar" method="get">'
         +'<label>ID do artigo do WordPress <input type="number" min="1" required name="post_id"></label> '
         +'<button>Conferir artigo</button></form><p>A cópia é criada como rascunho no Blogger. O original é preservado.</p>'
-        +'<p>Envio autenticado por POST /blogs/posts. O padrão é rascunho.</p>')
+        +'<p>Envio autenticado por POST /blogs/posts. O padrão é rascunho.</p>'
+        +'<p><a href="/blogs/pop/publicar">Publicar artigos já revisados do WordPress no Blogger Pop</a></p>')
 
 def client(key):
     return "GOOGLE" if key=="google" else "WP"
@@ -227,13 +230,15 @@ def posts(p: Post, request: Request):
     return results
 
 
-def pop_source(post_id):
+def pop_source(post_id, live=False):
     if post_id < 1 or post_id > 2147483647:
         raise HTTPException(400,"ID inválido")
     wp=sites["pop"]
     obj=api(f"{W}/rest/v1.1/sites/{wp}/posts/{post_id}?context=edit",token=env("WP_TOKEN_POP"))
     if str(obj.get("ID"))!=str(post_id) or obj.get("type")!="post" or obj.get("status") not in ("draft","publish") or obj.get("password"):
         raise HTTPException(400,"Confira o artigo e sua visibilidade")
+    if live and obj.get("status") != "publish":
+        raise HTTPException(400,"Somente artigos publicados no WordPress Pop podem ser copiados como públicos.")
     title=html.unescape(obj["title"]).strip()
     content=re.sub(r"<!--\s*/?wp:.*?-->","",obj["content"],flags=re.S).strip()
     if not title or not content or re.search(r"<(?:script|form|object|iframe)\b",content,re.I):
@@ -278,3 +283,156 @@ def copy_pop(post_id:int,digest:str,request:Request):
         params["pageToken"]=result["nextPageToken"]
     out=send(p,"blogger")
     return page(f'<h2>Rascunho criado</h2><p>{html.escape(p.title)}</p><p>ID {html.escape(out["id"])}</p><a href="/blogs">Voltar</a>')
+
+
+# Publicação restrita ao Universo Pop Z1. Não habilita o modo global de publicação.
+POP_BLOGGER_ID = "3590376722778639584"
+POP_LINES = ("Séries de streaming", "Cinema", "GTA VI", "Shows e festivais",
+             "Natal e Ano-Novo", "Games", "Doramas e K-pop",
+             "Vingadores: Doomsday", "Biografias", "Introdução")
+POP_BANNER = "https://delightful-xylophone-soul.wpcomstaging.com/wp-content/uploads/2026/12/banner-zyone-executiva.png"
+POP_AD_LINK = "https://escritorio.zyone.com.br/cadastro#?id=diamante&convite=NjM%3d"
+POP_LOCK = threading.Lock()
+
+def title_key(title):
+    return " ".join(html.unescape(title).split()).casefold()
+
+def pop_inventory(token):
+    if env("BLOGGER_POP") != POP_BLOGGER_ID:
+        raise HTTPException(409, "Destino Blogger Pop não confere.")
+    params={"view":"ADMIN","status":["live","draft","scheduled"],"maxResults":100,
+            "fields":"items(id,title,status,url),nextPageToken"}
+    items=[]
+    seen=set()
+    while True:
+        data=api(G+"/blogs/"+POP_BLOGGER_ID+"/posts?"+urlencode(params,doseq=True),token=token)
+        items.extend(data.get("items",[]))
+        page_token=data.get("nextPageToken")
+        if not page_token:
+            return items
+        if page_token in seen:
+            raise HTTPException(502,"Paginação inesperada. Nenhum envio autorizado.")
+        seen.add(page_token)
+        params["pageToken"]=page_token
+
+class PopValidation(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.ads=0
+        self.editorial=0
+        self.sponsored=False
+        self.banner_link=False
+        self.text=[]
+        self.anchor=None
+    def handle_starttag(self, tag, attrs):
+        a=dict(attrs)
+        if tag=="a":
+            self.anchor=(a.get("href") or "", (a.get("rel") or "").split())
+            if self.anchor[0]==POP_AD_LINK and "sponsored" in self.anchor[1]:
+                self.sponsored=True
+        if tag=="img":
+            src=a.get("src") or ""
+            alt=a.get("alt") or ""
+            if src==POP_BANNER:
+                self.ads+=1
+                if self.anchor and self.anchor[0]==POP_AD_LINK and "sponsored" in self.anchor[1] and alt.strip():
+                    self.banner_link=True
+            elif src.startswith("https://") and alt.strip():
+                self.editorial+=1
+    def handle_endtag(self, tag):
+        if tag=="a":
+            self.anchor=None
+    def handle_data(self, data):
+        self.text.append(data)
+
+def pop_live_posts(ids, label):
+    if label not in POP_LINES:
+        raise HTTPException(400,"Selecione uma linha editorial válida.")
+    if not re.fullmatch(r"[0-9]+(?:[ ,]+[0-9]+){0,7}", ids.strip()):
+        raise HTTPException(400,"Informe de um a oito IDs numéricos separados por vírgula.")
+    values=[int(i) for i in re.split(r"[ ,]+",ids.strip())]
+    if len(set(values))!=len(values):
+        raise HTTPException(400,"ID repetido neste lote.")
+    posts=[]
+    for pid in values:
+        p=pop_source(pid,live=True)
+        v=PopValidation()
+        v.feed(p.content)
+        if (v.ads!=1 or v.editorial<2 or not v.sponsored or not v.banner_link
+                or "publicidade" not in " ".join(v.text).casefold()):
+            raise HTTPException(400,f"Artigo {pid}: confira os dois visuais e o bloco publicitário patrocinado.")
+        posts.append(p.model_copy(update={"labels":[label],"mode":"publish"}))
+    return posts
+
+def pop_batch_digest(posts):
+    return hashlib.sha256(json.dumps([(p.id,p.title,p.content,p.labels) for p in posts],
+        ensure_ascii=False).encode()).hexdigest()
+
+@router.get("/pop/publicar")
+def pop_publish_panel(ids: str="", label: str="GTA VI"):
+    options="".join(f'<option{" selected" if x==label else ""}>{html.escape(x)}</option>' for x in POP_LINES)
+    base='<h2>Publicação exclusiva — Universo Pop Z1</h2><p>Origem: WordPress Pop; destino: Blogger Pop. Não altera outros blogs nem os originais.</p>'
+    base+='<p><a href="/blogs/pop/inventario">Conferir postagens existentes no Blogger</a></p>'
+    base+=f'<form method="get"><label>IDs do WordPress (máximo 8) <input name="ids" required value="{html.escape(ids)}"></label><label> Linha editorial <select name="label">{options}</select></label><button>Conferir lote</button></form>'
+    if ids:
+        posts=pop_live_posts(ids,label)
+        existing={title_key(x["title"]):x for x in pop_inventory(google())}
+        base+='<h3>Prévia dos artigos</h3><ul>'
+        for p in posts:
+            msg="Já existe; será preservado" if title_key(p.title) in existing else "Novo artigo público"
+            base+=f'<li>{html.escape(p.title)} — {msg}</li>'
+        base+='</ul>'
+        base+=f'<form method="post" action="/blogs/pop/publicar?{html.escape(urlencode({"ids":ids,"label":label,"digest":pop_batch_digest(posts)}))}"><button>Publicar artigos novos no Blogger Pop</button></form>'
+    response=page(base)
+    response.headers["Referrer-Policy"]="same-origin"
+    return response
+
+@router.get("/pop/inventario")
+def pop_inventory_panel():
+    items=pop_inventory(google())
+    return page(f'<h2>Universo Pop Z1: {len(items)} postagens</h2><ul>'+''.join(
+        f'<li>{html.escape(x["title"])} — {html.escape(x.get("status","Não informado"))} — ID {html.escape(str(x["id"]))}</li>' for x in items)
+        +'</ul><a href="/blogs/pop/publicar">Voltar à publicação</a>')
+
+@router.post("/pop/publicar")
+def pop_publish_batch(request:Request,ids:str,label:str,digest:str):
+    if request.headers.get("origin") != BASE:
+        raise HTTPException(403, "Origem inválida.")
+    posts=pop_live_posts(ids,label)
+    if not secrets.compare_digest(pop_batch_digest(posts),digest):
+        raise HTTPException(409,"Artigos alterados. Confira a prévia novamente.")
+    results=[]
+    with POP_LOCK:
+        token=google()
+        # Não reutilizar títulos, mesmo se o artigo já estiver em rascunho.
+        existing={title_key(x["title"]):x for x in pop_inventory(token)}
+        for p in posts:
+            k=title_key(p.title)
+            if k in existing:
+                results.append((p.title,"Preservado: já existe",str(existing[k]["id"])))
+                continue
+            try:
+                obj=api(G+"/blogs/"+POP_BLOGGER_ID+"/posts?isDraft=false",token=token,
+                        data={"title":p.title,"content":p.content,"labels":p.labels})
+            except HTTPException as exc:
+                results.append((p.title,"Falha ou envio incerto: "+str(exc.detail),""))
+                break
+            ident=str(obj.get("id") or "")
+            if not ident:
+                results.append((p.title,"Envio incerto; confira o inventário antes de repetir",""))
+                break
+            # A resposta de criação confirma o ID, mas a listagem ADMIN confirma o status.
+            existing[k]=obj
+            results.append((p.title,"Criado; conferir status",ident))
+        final={str(x["id"]):x for x in pop_inventory(token)}
+    rows=[]
+    for title,msg,ident in results:
+        current=final.get(ident,{})
+        status=current.get("status","")
+        if msg=="Criado; conferir status" and status.upper()=="LIVE":
+            msg="Publicado e confirmado"
+        elif msg=="Criado; conferir status":
+            msg += " ("+(status or "não informado")+")"
+        rows.append(f'<li>{html.escape(title)} — {html.escape(msg)} — ID {html.escape(ident)}</li>')
+    return page('<h2>Resultado do lote</h2><ul>'+''.join(rows)+'</ul>'
+        +'<p><a href="/blogs/pop/inventario">Conferir inventário</a></p><a href="/blogs/pop/publicar">Novo lote</a>')
