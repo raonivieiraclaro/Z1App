@@ -204,7 +204,16 @@ def send(p, dest):
                 if old!=digest or not result:
                     raise HTTPException(409,"ID usado ou envio incerto. Verifique o painel antes de reenviar.")
                 return json.loads(result)
-        obj=api(url, token=token, **args)
+        try:
+            obj=api(url, token=token, **args)
+        except HTTPException as exc:
+            # Only an explicit rate rejection can release this reservation.
+            # Timeouts and unknown results must stay locked for review.
+            if exc.status_code == 502 and exc.detail == "Provedor retornou HTTP 429":
+                with db:
+                    db.execute("DELETE FROM posts WHERE k=? AND hash=? AND result IS NULL",(key,digest))
+                raise HTTPException(429,"Limite do provedor. Aguarde antes de tentar novamente.") from None
+            raise
         ident=obj.get("id") or obj.get("ID")
         if not ident:
             raise HTTPException(502,"Sem confirmação. Confira o painel.")
